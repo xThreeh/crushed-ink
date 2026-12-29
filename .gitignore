@@ -1,0 +1,4 @@
+weights/
+*.zarr/
+__pycache__/
+.venv/

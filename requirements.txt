@@ -1,0 +1,9 @@
+numpy
+torch>=2.4
+scipy
+zarr>=3
+fsspec
+aiohttp
+numcodecs
+tifffile
+imagecodecs
