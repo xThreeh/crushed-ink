@@ -11,11 +11,13 @@ Ink detection directly in the 3D scan of a Herculaneum scroll, also where the sc
 ```bash
 git clone https://github.com/xThreeh/crushed-ink
 cd crushed-ink
-pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install torch \
+  --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 
-SCANS=s3://vesuvius-challenge-open-data/PHerc0306B/volumes
-python crushed_ink.py $SCANS/20250521133212-8.640um-1.2m-116keV-masked.zarr/0 ink.zarr \
+SCAN=s3://vesuvius-challenge-open-data/PHerc0306B/volumes
+SCAN=$SCAN/20250521133212-8.640um-1.2m-116keV-masked.zarr/0
+python crushed_ink.py $SCAN ink.zarr \
   --box 9216 9344 2816 2944 3968 4224
 ```
 
@@ -24,9 +26,9 @@ The two public weight files are downloaded to `weights/` the first time and chec
 | Option | What it does |
 |---|---|
 | `--box` | Region to read, as `z0 z1 y0 y1 x0 x1`. `-1` means to the end. Without it, the whole volume |
-| `--part i/n` | Every n-th column of the box, so n GPUs can share a scroll. A run that stops continues where it was |
-| `--step 192` | 3.4 times fewer cubes, with less blending. The figures below use the default, 128 |
-| `--face outer` | For flat fragments, which have no inside. See [Flat fragments](#flat-fragments) |
+| `--part` | `i/n` reads every n-th column of the box, so n GPUs can share a scroll. A run that stops continues where it was |
+| `--step` | `192` reads 3.4 times fewer cubes, with less blending. The figures below use the default, 128 |
+| `--face` | `outer` is for flat fragments, which have no inside. See [Flat fragments](#flat-fragments) |
 
 On an RTX 4060 (8 GB) the computation takes about 1 s per cube of 256 voxels. With the download of the scan, a block of 124 cubes took 7.5 minutes from start to finish. Empty cubes are skipped, and the scan is downloaded ahead while the GPU works. Cards without native bfloat16, such as the T4 and the V100, use float16; this was checked on an RTX card, not on one of those.
 
