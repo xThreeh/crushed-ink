@@ -2,8 +2,8 @@
 
 Modified from an MIT-licensed file; its notice is in THIRD_PARTY.md. Changed here: the readers are given already loaded, the normals come
 from the mark of the surface network and not from the brightness of the CT, the way out of the scroll comes from its outline instead of
-its axis, the surfaces reach 120 voxels from the centre and not 96, and the eigenvectors are computed in groups, because PyTorch 2.11
-refuses 262,144 matrices in one call.
+its axis, the surfaces reach 120 voxels from the centre and not 96, each one is read once and not also turned by 180 degrees, and the
+eigenvectors are computed in groups, because PyTorch 2.11 refuses 262,144 matrices in one call.
 
 Inside the cube: (1) sheet normals from the structure tensor of the mark of the surface network; (2) a frame whose w axis is the mean normal pointing
 out of the scroll; (3) a stack of height fields, one every `step` voxels, whose slope follows the local normals;
@@ -13,6 +13,11 @@ import math
 
 import torch
 import torch.nn.functional as F
+
+
+def half_type():
+    """bfloat16 where the card has it; float16 on older cards (T4, V100), which only imitate it, slowly and with many times the memory."""
+    return torch.bfloat16 if not torch.cuda.is_available() or torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
 
 
 def gauss1d(s, dev):
@@ -154,13 +159,11 @@ class Lift:
             lay = lay.view(B, self.layers, T, T); ok = ins & (lay > 0); occ[i:i + B] = ok.float().mean((1, 2, 3))
             if not (occ[i:i + B] > 0.02).any():
                 continue
-            inp = fast_mad(lay, ok)[:, None]; p = 0; fl = [(), (3, 4)]                    # each tile as it is and turned by 180 degrees
-            with torch.autocast(self.dev.type, dtype=torch.bfloat16, enabled=self.dev.type == "cuda"):
-                for f in fl:
-                    for net in self.nets:
-                        o = torch.sigmoid(net(torch.flip(inp, f) if f else inp).float()).reshape(B, T, T)
-                        p = p + (torch.flip(o, [t - 2 for t in f]) if f else o)
-            G[i:i + B] = (ok.float().mean(1) > 0.5).float(); P[i:i + B] = p / (len(fl) * len(self.nets)) * G[i:i + B]
+            inp = fast_mad(lay, ok)[:, None]; p = 0
+            with torch.autocast(self.dev.type, dtype=half_type(), enabled=self.dev.type == "cuda"):
+                for net in self.nets:
+                    p = p + torch.sigmoid(net(inp).float()).reshape(B, T, T)
+            G[i:i + B] = (ok.float().mean(1) > 0.5).float(); P[i:i + B] = p / len(self.nets) * G[i:i + B]
         # back to voxels: per (v,u) column, linear interpolation between neighbouring height fields
         wi = torch.arange(int(math.floor(float(s[0]))) - 2, int(math.ceil(float(s[-1]))) + 3, device=self.dev).float()
         Hc = H.permute(1, 2, 0).reshape(-1, S).contiguous(); Pc = P.permute(1, 2, 0).reshape(-1, S)

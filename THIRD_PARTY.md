@@ -6,6 +6,7 @@
 | `surface_m7_nnunet` | Marks the sheets; downloaded, not copied here | Apache 2.0 |
 | `argus-v3`, fine-tuned from `reader-v3` | Reads the ink; downloaded, not copied here | MIT |
 | HercUeNet labels of PHerc0846A | Results and `crushed_sheets.jpg` | MIT |
+| [HercuLabels](https://github.com/daviddemeij/herculabels), catalogue of public ink labels | Results on the written face | CC BY 4.0, some labels CC BY-NC 4.0 |
 | Vesuvius Challenge open data: scans, segments and ink labels | Results and images | CC BY-NC 4.0 |
 
 ## Notice of the parallel surfaces

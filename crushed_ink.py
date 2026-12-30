@@ -17,9 +17,9 @@ from torch import nn
 from torch.nn import functional as F
 
 try:
-    from .parallel import Lift
+    from .parallel import Lift, half_type
 except ImportError:  # run as a script
-    from parallel import Lift
+    from parallel import Lift, half_type
 
 LAYERS = 17
 SURFACE, READERS = "weights/m7.pth", ("weights/argus-v3.pth",)
@@ -29,8 +29,6 @@ WEIGHTS = {  # file: where it is published and its SHA-256
                "17465b77591b794638e671f1a9f79c4cf1e79821f302e6fc235e3725e5da7d7e"),
     "argus-v3.pth": (HUB + "ruiconte/argus-v3/resolve/main/argus-v3.pth",
                      "2d887d2bffaadcefae1507bea269e04e1e79c47a6320cce6071d701b4089bbe3"),
-    "w2zl_arg_ep02.pth": (HUB + "LeeXiangNO1/trigeo-ink-3d/resolve/main/weights/v3/native/w2zl_arg_ep02.pth",
-                          "711437f9fb5b1d6343430bb0464a27b6a50666da0d699ae36324020886d25a96"),
 }
 
 
@@ -77,20 +75,20 @@ class _Residual(nn.Module):
 
 
 class ResUNet(nn.Module):
-    """Residual U-Net of nnU-Net, six levels, in 2 or 3 dimensions."""
+    """Residual U-Net of nnU-Net, six levels, in 2 or 3 dimensions. `skip` leaves out the last levels: 1 answers at half the resolution."""
 
     CH, N = (32, 64, 128, 256, 320, 320), (1, 3, 4, 6, 6, 6)
 
-    def __init__(self, d: int, n_in: int, n_out: int):
+    def __init__(self, d: int, n_in: int, n_out: int, skip: int = 0):
         super().__init__()
         ch, up = self.CH, nn.ConvTranspose2d if d == 2 else nn.ConvTranspose3d
         self.stem = _Step(d, n_in, ch[0])
         self.enc = nn.ModuleList(
             nn.Sequential(*(_Residual(d, (ch[max(i - 1, 0)] if j == 0 else c), c, 2 if i and j == 0 else 1) for j in range(n)))
             for i, (c, n) in enumerate(zip(ch, self.N)))
-        self.up = nn.ModuleList(up(ch[-1 - i], ch[-2 - i], 2, 2) for i in range(5))
-        self.dec = nn.ModuleList(_Step(d, 2 * ch[-2 - i], ch[-2 - i]) for i in range(5))
-        self.fin = (nn.Conv2d if d == 2 else nn.Conv3d)(ch[0], n_out, 1)
+        self.up = nn.ModuleList(up(ch[-1 - i], ch[-2 - i], 2, 2) for i in range(5 - skip))
+        self.dec = nn.ModuleList(_Step(d, 2 * ch[-2 - i], ch[-2 - i]) for i in range(5 - skip))
+        self.fin = (nn.Conv2d if d == 2 else nn.Conv3d)(ch[skip], n_out, 1)
 
     def forward(self, x):
         x, hs = self.stem(x), []
@@ -156,36 +154,66 @@ class Reader(nn.Module):
 
 
 def load_surface(path: str) -> nn.Module:
-    net = ResUNet(3, 1, 2)
+    net = ResUNet(3, 1, 2, skip=1)
     with torch.serialization.safe_globals([np._core.multiarray.scalar, np.dtype, *(type(np.dtype(t)) for t in ("f4", "f8", "i4", "i8"))]):
         p = torch.load(path, map_location="cpu", weights_only=True)["network_weights"]
-    net.load_state_dict(_translate(p, "encoder.", "decoder.", "decoder.seg_layers.4."))
+    p = _translate(p, "encoder.", "decoder.", "decoder.seg_layers.3.")
+    net.load_state_dict({k: v for k, v in p.items() if not k.startswith(("up.4.", "dec.4."))})
     return net
 
 
-def sheet(net: nn.Module, x: torch.Tensor, window: int = 192) -> torch.Tensor:
-    """Sheet probability in a cube of brightness (0 to 255): eight overlapping windows, blended with a Gaussian weight.
+class Sheets:
+    """Where the surface network sees papyrus sheets (0 to 1), in the 256 cube that starts at a voxel of the scan.
 
-    The eight windows reach the faces of the cube. Reading only its centre leaves holes where neighbouring cubes meet.
+    The scan is read by windows of 192 voxels that start every 160, blended with a Gaussian weight. Each one is read once and shared by
+    all the cubes that touch it. The answer has half the resolution of the scan, enough for the direction of the sheets.
     """
-    x = (x.clamp(0, 212) - 87.544) / 47.744
-    g = torch.exp(-0.5 * ((torch.arange(window, device=x.device) - (window - 1) / 2) / (window / 8)) ** 2)
-    g = (g[:, None, None] * g[:, None] * g).clamp(min=1e-4)
-    out, total = torch.zeros_like(x), torch.zeros_like(x)
-    for corner in np.ndindex(2, 2, 2):
-        q = tuple(slice(i * (n - window), i * (n - window) + window) for i, n in zip(corner, x.shape))
-        with torch.autocast("cuda", torch.bfloat16):
-            out[q] += g * net(x[q][None, None]).float().softmax(1)[0, 1]
-        total[q] += g
-    return out / total
+
+    SIZE, STEP = 192, 160
+
+    def __init__(self, net: nn.Module, volume, device="cuda"):
+        self.net, self.volume, self.dev, self.kept = net, volume, device, {}
+        g = torch.exp(-0.5 * ((torch.arange(self.SIZE // 2, device=device) - (self.SIZE / 2 - 1) / 2) / (self.SIZE / 16)) ** 2)
+        self.g = (g[:, None, None] * g[:, None] * g).clamp(min=1e-4)
+
+    def window(self, k):
+        if k not in self.kept:
+            x = self.volume.box([i * self.STEP for i in k], self.SIZE)
+            y = None
+            if x.any():
+                x = (torch.from_numpy(x).to(self.dev).float().clamp(0, 212) - 87.544) / 47.744
+                with torch.no_grad(), torch.autocast(self.dev, half_type()):
+                    y = self.net(x[None, None]).float().softmax(1)[0, 1].half()
+            self.kept[k] = y
+        return self.kept[k]
+
+    def __call__(self, corner, size: int = 256) -> torch.Tensor:
+        out = torch.zeros((size // 2,) * 3, device=self.dev)
+        total = torch.zeros_like(out)
+        first = [(v - self.SIZE) // self.STEP + 1 for v in corner]
+        last = [(v + size - 1) // self.STEP for v in corner]
+        for d in np.ndindex(*(v - u + 1 for u, v in zip(first, last))):
+            k = tuple(int(u + v) for u, v in zip(first, d))
+            y = self.window(k)
+            lo = [(i * self.STEP - v) // 2 for i, v in zip(k, corner)]  # of the window in the cube
+            q = tuple(slice(max(u, 0), min(u + self.SIZE // 2, size // 2)) for u in lo)
+            w = tuple(slice(t.start - u, t.stop - u) for t, u in zip(q, lo))
+            total[q] += self.g[w]
+            if y is not None:
+                out[q] += self.g[w] * y[w]
+        return F.interpolate((out / total)[None, None], scale_factor=2, mode="trilinear")[0, 0]
+
+    def forget(self, z: int):
+        """Frees the windows that end before the slice z."""
+        self.kept = {k: v for k, v in self.kept.items() if k[0] * self.STEP + self.SIZE > z}
 
 
-def read_cube(x: np.ndarray, surface: nn.Module, lift: Lift, out=None):
-    """Ink (0 to 1) of each voxel of the cube and its weight. `out(p, n)`: +1 where the normal n leaves the scroll at the voxel p."""
+def read_cube(x: np.ndarray, mark: torch.Tensor, lift: Lift, out=None):
+    """Ink (0 to 1) of each voxel of the cube and its weight, given the mark of its sheets. `out(p, n)`: +1 where the normal n leaves the
+    scroll at the voxel p."""
     out = out or (lambda p, n: torch.sign(n[:, 1]))
     with torch.no_grad():
-        t = torch.from_numpy(x.astype(np.float32)).to("cuda")
-        y = lift.one(t, sheet(surface, t), out)
+        y = lift.one(torch.from_numpy(x.astype(np.float32)), mark, out)
         if not torch.isfinite(y).all():
             raise FloatingPointError("the networks returned a value that is not finite")
         return y.cpu().numpy(), lift.valid.cpu().numpy()
@@ -221,19 +249,39 @@ def _open(path: str, level: str = "0"):
 
 
 class Volume:
-    """uint8 zarr (v2, one scale), local or remote (https, s3), read by chunks of 128 that are kept while they are needed."""
+    """uint8 zarr (v2, one scale), local or remote (https, s3), read by chunks of 128 that are kept while they are needed.
+
+    `inside(k)`, if given, says which chunks touch the scroll: the others are 0 and are not downloaded."""
 
     def __init__(self, path: str):
+        from concurrent.futures import ThreadPoolExecutor
         self.data = _open(path)
-        self.shape, self.kept = self.data.shape, {}
+        self.shape, self.kept, self.inside, self.pool = self.data.shape, {}, None, ThreadPoolExecutor(24)
+
+    def ask(self, k):
+        """Starts to read the chunk k, unless it is already here or on its way."""
+        if k not in self.kept:
+            self.kept[k] = self.pool.submit(self.chunk, k)
+        return self.kept[k]
+
+    def box(self, corner, size: int) -> np.ndarray:
+        """The cube of that size that starts at the voxel `corner`, with 0 outside the scan."""
+        x = np.zeros((size,) * 3, np.uint8)
+        ks = [range(max(v, 0) // 128, (min(v + size, n) - 1) // 128 + 1) for v, n in zip(corner, self.shape)]
+        ks = [(a, b, c) for a in ks[0] for b in ks[1] for c in ks[2]]
+        for k, t in [(k, self.ask(k)) for k in ks]:
+            t = t.result()
+            lo = [max(i * 128, v) for i, v in zip(k, corner)]
+            hi = [min(i * 128 + 128, v + size) for i, v in zip(k, corner)]
+            x[tuple(slice(a - v, b - v) for a, b, v in zip(lo, hi, corner))] = t[tuple(slice(a - i * 128, b - i * 128) for a, b, i in zip(lo, hi, k))]
+        return x
 
     def chunk(self, k) -> np.ndarray:
-        if k not in self.kept:
-            out = np.zeros((128,) * 3, np.uint8)
+        out = np.zeros((128,) * 3, np.uint8)
+        if self.inside is None or self.inside(k):
             t = _read(self.data, tuple(slice(i * 128, i * 128 + 128) for i in k))
             out[tuple(slice(0, n) for n in t.shape)] = t
-            self.kept[k] = out
-        return self.kept[k]
+        return out
 
 
 class Predictor:
@@ -243,12 +291,11 @@ class Predictor:
     """
 
     def __init__(self, volume, surface: str, readers, out=None, step: int = 128):
-        from concurrent.futures import ThreadPoolExecutor
         if not torch.cuda.is_available():
             raise SystemExit("crushed_ink needs an NVIDIA GPU and a CUDA build of PyTorch: see the install line of the README")
-        self.volume, self.step, self.read, self.partial, self.pool = volume, step, set(), {}, ThreadPoolExecutor(8)
+        self.volume, self.step, self.read, self.partial = volume, step, set(), {}
         self.out = out
-        self.surface = load_surface(fetch(surface)).cuda().eval()
+        self.sheets = Sheets(load_surface(fetch(surface)).cuda().eval(), volume)
         self.lift = Lift([Reader(fetch(r)).cuda().eval() for r in readers])
         self.window = self.weights()
 
@@ -270,14 +317,12 @@ class Predictor:
             lo, hi = [max(i * 128, v) for i, v in zip(k, o)], [min(i * 128 + 128, v + 256) for i, v in zip(k, o)]
             parts.append((k, tuple(slice(u - i * 128, w - i * 128) for u, w, i in zip(lo, hi, k)),
                           tuple(slice(u - v, w - v) for u, w, v in zip(lo, hi, o))))
-        x = np.zeros((256,) * 3, np.uint8)
-        for (_, q, c), t in zip(parts, self.pool.map(self.volume.chunk, ks)):
-            x[c] = t[q]
+        x = self.volume.box(o, 256)
         if (x > 0).mean() < 0.02:
             return
         corner = torch.tensor(o, dtype=torch.float32)
         out = self.out and (lambda p, n: self.out(p + corner.to(p.device), n))
-        r, weight = read_cube(x, self.surface, self.lift, out)
+        r, weight = read_cube(x, self.sheets(o), self.lift, out)
         w = self.window * weight
         r = r * w
         for k, q, c in parts:
@@ -304,13 +349,20 @@ class Outline:
     Every sheet lies between two edges of the scroll. Walking from a point along the normal of its sheet, the nearer edge is the
     outside, and the text is on the other face. This needs no axis, so it also holds in a flattened scroll, where most sheets do
     not face the axis at all. The outline is the masked scan (0 outside the papyrus) with its holes filled, about 0.3 mm a voxel.
+    A flat fragment has no inside, so there the rule can pick the wrong face: `face` "outer" reads the other one.
     """
 
-    def __init__(self, scan: np.ndarray, scale: float):
+    def __init__(self, scan: np.ndarray, scale: float, face: str = "inner"):
         from scipy.ndimage import binary_fill_holes
         self.dev = "cuda" if torch.cuda.is_available() else "cpu"
         self.mask = torch.from_numpy(np.stack([binary_fill_holes(m > 0) for m in scan])).to(self.dev)
+        self.scan, self.sign = scan > 0, {"inner": 1.0, "outer": -1.0}[face]
         self.scale, self.reach = scale, torch.arange(float(max(scan.shape)), device=self.dev)[None, :, None]
+
+    def touches(self, k) -> bool:
+        """Whether the chunk k of 128 voxels has any papyrus, with one coarse voxel to spare."""
+        q = [(int(i * 128 // self.scale) - 1, int((i * 128 + 128) // self.scale) + 2) for i in k]
+        return bool(self.scan[tuple(slice(max(a, 0), max(b, 0)) for a, b in q)].any())
 
     def edge(self, p, n):
         q = (p[:, None] / self.scale + self.reach * n[:, None]).round().long()
@@ -319,12 +371,14 @@ class Outline:
         return torch.where(ok & self.mask[q[..., 0], q[..., 1], q[..., 2]], self.reach[0, :, 0], -1.0).amax(1)
 
     def __call__(self, p, n):
-        """+1 where the normal n (k, zyx) goes out of the scroll at the voxel p of the scan (k, zyx), -1 where it goes in."""
+        """+1 where the normal n (k, zyx) goes out of the scroll at the voxel p of the scan (k, zyx), -1 where it goes in.
+
+        For the outer face the signs are swapped."""
         p, n = p.to(self.dev), n.to(self.dev)
-        return torch.cat([torch.where(self.edge(a, b) <= self.edge(a, -b), 1.0, -1.0) for a, b in zip(p.split(4096), n.split(4096))])
+        return torch.cat([torch.where(self.edge(a, b) <= self.edge(a, -b), self.sign, -self.sign) for a, b in zip(p.split(4096), n.split(4096))])
 
 
-def outline(volume: str) -> Outline:
+def outline(volume: str, face: str = "inner") -> Outline:
     """The outline of a scan from a coarse level of its zarr, about 32 times smaller."""
     path = volume.rstrip("/").removesuffix("/0")
     full = _open(path, "0").shape[0]
@@ -332,7 +386,7 @@ def outline(volume: str) -> Outline:
     scan = _read(a, slice(None))
     if (scan > 0).mean() > 0.9:
         raise ValueError("the scan has no mask (0 outside the papyrus): use its masked version")
-    return Outline(scan, full / a.shape[0])
+    return Outline(scan, full / a.shape[0], face)
 
 
 def ome_zarr(output: str, shape):
@@ -346,7 +400,7 @@ def ome_zarr(output: str, shape):
 
 
 def infer(volume: str, output: str, box: list[int], surface: str, readers=READERS, step: int = 128,
-          part: str = "0/1", tile: int = 12):
+          part: str = "0/1", face: str = "inner", tile: int = 12):
     """Ink of the box z0 z1 y0 y1 x0 x1 (-1: to the end) in an OME-Zarr with chunks of 128.
 
     The box is cut in columns of `tile` x `tile` chunks that do not depend on each other: `part` i/n does every n-th one, so
@@ -356,7 +410,8 @@ def infer(volume: str, output: str, box: list[int], surface: str, readers=READER
 
     vol = Volume(volume)
     out = ome_zarr(output, vol.shape)
-    p = Predictor(vol, surface, readers, outline(volume), step)
+    p = Predictor(vol, surface, readers, outline(volume, face), step)
+    vol.inside = p.out.touches
     lo = [box[2 * i] // 128 for i in range(3)]
     hi = [((box[2 * i + 1] if 0 < box[2 * i + 1] < vol.shape[i] else vol.shape[i]) - 1) // 128 + 1 for i in range(3)]
     columns = [(y, x) for y in range(lo[1], hi[1], tile) for x in range(lo[2], hi[2], tile)]
@@ -365,8 +420,12 @@ def infer(volume: str, output: str, box: list[int], surface: str, readers=READER
         mark = Path(f"{output}.done") / f"{lo[0]}-{hi[0]}-{ty}-{tx}"
         if mark.exists():
             continue
-        p.read, p.partial, vol.kept = set(), {}, {}
+        p.read, p.partial, p.sheets.kept, vol.kept = set(), {}, {}, {}
         for kz in range(lo[0], hi[0]):
+            for k in np.ndindex(5, tile + 4, tile + 4):  # the scan is downloaded while the GPU works on the chunks before
+                k = (kz + k[0], ty + k[1] - 2, tx + k[2] - 2)
+                if all(0 <= i * 128 < t for i, t in zip(k, vol.shape)) and p.out.touches(k):
+                    vol.ask(k)
             for ky in range(ty, min(ty + tile, hi[1])):
                 for kx in range(tx, min(tx + tile, hi[2])):
                     y = p.chunk((kz, ky, kx))
@@ -375,6 +434,7 @@ def infer(volume: str, output: str, box: list[int], surface: str, readers=READER
                         out[q] = y[tuple(slice(0, s.stop - s.start) for s in q)]
             p.partial = {k: v for k, v in p.partial.items() if k[0] > kz}
             vol.kept = {k: v for k, v in vol.kept.items() if k[0] > kz}
+            p.sheets.forget(kz * 128 + 128)
         mark.parent.mkdir(exist_ok=True)
         mark.touch()
         print(f"column {number + 1} of {len(columns)} done", flush=True)
@@ -390,5 +450,7 @@ if __name__ == "__main__":
     a.add_argument("--readers", nargs="+", default=READERS, help="ink readers, their answers are averaged")
     a.add_argument("--step", type=int, default=128, help="voxels between cubes")
     a.add_argument("--part", default="0/1", help="i/n: do every n-th column, one process per GPU")
+    a.add_argument("--face", choices=("inner", "outer"), default="inner",
+                   help="written face: inner in a closed scroll; in a flat fragment read a small box both ways and keep the one with letters")
     a = a.parse_args()
-    infer(a.volume, a.output, a.box, a.surface, a.readers, a.step, a.part)
+    infer(a.volume, a.output, a.box, a.surface, a.readers, a.step, a.part, a.face)
