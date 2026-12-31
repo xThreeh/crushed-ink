@@ -28,9 +28,10 @@ The two public weight files are downloaded to `weights/` the first time and chec
 | `--box` | Region to read, as `z0 z1 y0 y1 x0 x1`. `-1` means to the end. Without it, the whole volume |
 | `--part` | `i/n` reads every n-th column of the box, so n GPUs can share a scroll. A run that stops continues where it was |
 | `--step` | `192` reads 3.4 times fewer cubes, with less blending. The figures below use the default, 128 |
+| `--exact` | Marks the sheets at full resolution and reads each surface twice, the second time turned by 180 degrees. About three times slower. See [Results](#results) |
 | `--face` | `outer` is for flat fragments, which have no inside. See [Flat fragments](#flat-fragments) |
 
-On an RTX 4060 (8 GB) the computation takes about 1 s per cube of 256 voxels. With the download of the scan, a block of 124 cubes took 7.5 minutes from start to finish. Empty cubes are skipped, and the scan is downloaded ahead while the GPU works. Cards without native bfloat16, such as the T4 and the V100, use float16; this was checked on an RTX card, not on one of those.
+On an RTX 4060 (8 GB) the computation takes 1 to 2 s per cube of 256 voxels. With the download of the scan, a block of 124 cubes took 7.5 minutes from start to finish. Empty cubes are skipped, and the scan is downloaded ahead while the GPU works. Cards without native bfloat16, such as the T4 and the V100, use float16; this was checked on an RTX card, not on one of those.
 
 The output goes from 1 to 255, about 45 on blank papyrus, and 0 means that nothing was read. Use the masked version of a scan: the program needs its outline.
 
@@ -48,16 +49,18 @@ Steps 1, 2 and 4 are what this program adds to the existing method. No network w
 
 The score is the AUC at the sheet: 1 is a perfect order and 0.5 is chance. The existing method uses the same parallel surfaces and the same ink reader, but takes the direction from the brightness of the scan and the written face from the axis. Both were run on the same points.
 
-| Test | Existing method | crushed-ink |
-|---|---|---|
-| PHerc0846A, crushed: five sheets not used before | 0.647 | **0.676** |
-| PHerc0846A, crushed: seven sheets used in development | 0.656 | **0.714** |
-| PHerc0841: 60,213 public points | 0.875 | **0.888** |
-| Six scrolls: agreement with `reader-v4` on finished segments | 0.930 | **0.936** |
+| Test | Existing method | crushed-ink | crushed-ink `--exact` |
+|---|---|---|---|
+| PHerc0846A, crushed: five sheets not used before | 0.647 | 0.676 | **0.679** |
+| PHerc0846A, crushed: seven sheets used in development | 0.656 | 0.714 | **0.726** |
+| PHerc0841: 60,213 public points | 0.875 | **0.888** | 0.887 |
+| Six scrolls: agreement with `reader-v4` on finished segments | 0.930 | 0.936 | **0.938** |
+
+On the seven sheets most of the gain of `--exact` comes from a single one (+0.143): four rise and three fall, by up to 0.043. In the other tests it changes the mean by 0.003 or less.
 
 ### Crushed scroll, sheets not used before
 
-The method, the 180,000 points and the comparison were written down before the run. That run, with a slower version of the program, gave 0.679. The table has the current version, 2.8 times faster, on the same points.
+The method, the 180,000 points and the comparison were written down before the run. That run used what is now `--exact` and gave 0.679. The table has the default settings on the same points.
 
 | Sheet of PHerc0846A | Existing method | crushed-ink |
 |---|---|---|

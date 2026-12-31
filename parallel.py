@@ -2,8 +2,8 @@
 
 Modified from an MIT-licensed file; its notice is in THIRD_PARTY.md. Changed here: the readers are given already loaded, the normals come
 from the mark of the surface network and not from the brightness of the CT, the way out of the scroll comes from its outline instead of
-its axis, the surfaces reach 120 voxels from the centre and not 96, each one is read once and not also turned by 180 degrees, and the
-eigenvectors are computed in groups, because PyTorch 2.11 refuses 262,144 matrices in one call.
+its axis, the surfaces reach 120 voxels from the centre and not 96, each one is read also turned by 180 degrees only if `turn`, and the
+eigenvectors come from a closed formula, which needs much less GPU memory.
 
 Inside the cube: (1) sheet normals from the structure tensor of the mark of the surface network; (2) a frame whose w axis is the mean normal pointing
 out of the scroll; (3) a stack of height fields, one every `step` voxels, whose slope follows the local normals;
@@ -27,9 +27,9 @@ def gauss1d(s, dev):
 
 def blur(v, s):                                                        # v (N,1,D,H,W)
     k = gauss1d(s, v.device); r = len(k) // 2
-    for ax in (2, 3, 4):
-        sh = [1, 1, 1, 1, 1]; sh[ax] = len(k); pad = [0] * 6; pad[2 * (4 - ax)] = pad[2 * (4 - ax) + 1] = r
-        v = F.conv3d(F.pad(v, pad, mode="replicate"), k.view(sh))
+    for ax in (2, 3, 4):                                                # line by line: a 3D convolution asks for gigabytes of work space
+        t = v.movedim(ax, 4); a = t.shape
+        v = F.conv1d(F.pad(t.reshape(-1, 1, a[4]), (r, r), mode="replicate"), k.view(1, 1, -1)).view(a).movedim(4, ax)
     return v
 
 
@@ -43,12 +43,27 @@ def sheet_normals(x, mark, sig_grad=1.0, sig_int=4.0):
         return M / (M.diagonal(dim1=-2, dim2=-1).sum(-1)[..., None, None] + 1e-6)
     A = tensor_field(x, sig_grad, sig_int); tr = A.diagonal(dim1=-2, dim2=-1).sum(-1)
     M = unit(tensor_field(mark * 255, sig_grad, sig_int, x))
-    flat = (M.double().cpu() if x.device.type == "cpu" else M).reshape(-1, 3, 3)
-    parts = [torch.linalg.eigh(m) for m in flat.split(16384)]
-    ev = torch.cat([a for a, _ in parts]).view(M.shape[:-1]); vec = torch.cat([b for _, b in parts]).view(M.shape)
-    n = vec[..., 2].float().to(x.device); ev = ev.float().to(x.device)
-    conf = (ev[..., 2] - ev[..., 1]) * (tr > 0.02 * tr[tr > 0].median() if (tr > 0).any() else tr > 0)
+    n, gap = main_direction(M)
+    conf = gap * (tr > 0.02 * tr[tr > 0].median() if (tr > 0).any() else tr > 0)
     return n.permute(3, 0, 1, 2), conf
+
+
+def main_direction(M):
+    """Eigenvector of the largest eigenvalue of symmetric 3 x 3 matrices (..., 3, 3), and how far that eigenvalue is from the second.
+
+    By the closed formula: the solver of PyTorch asks for gigabytes on the GPU."""
+    M = M.double(); eye = torch.eye(3, dtype=M.dtype, device=M.device)
+    m = M.diagonal(dim1=-2, dim2=-1).mean(-1); D = M - m[..., None, None] * eye
+    p = (D.square().sum((-2, -1)) / 6).sqrt().clamp_min(1e-30)
+    t = torch.acos((torch.linalg.det(D / p[..., None, None]) / 2).clamp(-1, 1)) / 3
+    first, last = 2 * torch.cos(t), 2 * torch.cos(t + 2 * math.pi / 3)      # they add up to 0 with the second
+    R = D / p[..., None, None] - first[..., None, None] * eye             # its rows are at right angles to the eigenvector
+    c = torch.stack([torch.linalg.cross(R[..., i, :], R[..., j, :]) for i, j in ((0, 1), (0, 2), (1, 2))], -2)
+    size = c.square().sum(-1); best = size.argmax(-1)
+    v = c.gather(-2, best[..., None, None].expand(*best.shape, 1, 3))[..., 0, :]
+    flat = size.amax(-1) < 1e-20                                          # no direction stands out
+    v = torch.where(flat[..., None], eye[0], v / v.norm(dim=-1, keepdim=True).clamp_min(1e-30))
+    return v.float(), (p * (2 * first + last)).float()
 
 
 def tensor_field(x, sig_grad, sig_int, ref=None):
@@ -83,10 +98,10 @@ class Lift:
     """Settings of the original file, chosen on PHerc0841 and PHerc1447. `nets`: readers, their answers are averaged."""
 
     def __init__(self, nets, device="cuda", step=4, tile=256, grid=8, layers=17, batch=4, smooth=4.0, iters=8, lam=0.05, anch=0.03,
-                 smax=120, cg=30):
+                 smax=120, cg=30, turn=False):
         self.nets, self.dev, self.valid = nets, torch.device(device), None
         self.__dict__.update(step=step, tile=tile, grid=grid, layers=layers, batch=batch, smooth=smooth, iters=iters, lam=lam,
-                             anch=anch, smax=smax, cg=cg)
+                             anch=anch, smax=smax, cg=cg, turn=turn)
 
     def frame(self, n, conf, out, centre):
         T = torch.einsum("azyx,bzyx,zyx->ab", n, n, conf)
@@ -121,14 +136,13 @@ class Lift:
             bu = 0.5 * (gu[:, :, 1:] + gu[:, :, :-1]) * self.grid; bv = 0.5 * (gv[:, 1:] + gv[:, :-1]) * self.grid
 
             def A(t):
-                du = wu * (t[:, :, 1:] - t[:, :, :-1]); dv = wv * (t[:, 1:] - t[:, :-1]); o = anchor * t
-                o = o - F.pad(du, (0, 1)) + F.pad(du, (1, 0)) - F.pad(dv, (0, 0, 0, 1)) + F.pad(dv, (0, 0, 1, 0))
+                o = anchor * t
+                du = wu * (t[:, :, 1:] - t[:, :, :-1]); o[:, :, :-1] -= du; o[:, :, 1:] += du
+                dv = wv * (t[:, 1:] - t[:, :-1]); o[:, :-1] -= dv; o[:, 1:] += dv
                 # thin-plate term: keeps flat where the normals are missing
                 for d in (1, 2):
-                    k = t.narrow(d, 2, G - 2) - 2 * t.narrow(d, 1, G - 2) + t.narrow(d, 0, G - 2)
-                    p = [0, 0, 0, 0]; i = 2 * (2 - d)
-                    for off, m in ((0, 1.0), (1, -2.0), (2, 1.0)):
-                        pp = list(p); pp[i] = off; pp[i + 1] = 2 - off; o = o + self.lam * m * F.pad(k, pp)
+                    k = self.lam * (t.narrow(d, 2, G - 2) - 2 * t.narrow(d, 1, G - 2) + t.narrow(d, 0, G - 2))
+                    o.narrow(d, 0, G - 2).add_(k); o.narrow(d, 1, G - 2).sub_(k, alpha=2); o.narrow(d, 2, G - 2).add_(k)
                 return o
             b = anchor * s[:, None, None]; tu, tv = wu * bu, wv * bv
             b = b - F.pad(tu, (0, 1)) + F.pad(tu, (1, 0)) - F.pad(tv, (0, 0, 0, 1)) + F.pad(tv, (0, 0, 1, 0))
@@ -163,7 +177,9 @@ class Lift:
             with torch.autocast(self.dev.type, dtype=half_type(), enabled=self.dev.type == "cuda"):
                 for net in self.nets:
                     p = p + torch.sigmoid(net(inp).float()).reshape(B, T, T)
-            G[i:i + B] = (ok.float().mean(1) > 0.5).float(); P[i:i + B] = p / len(self.nets) * G[i:i + B]
+                    if self.turn:
+                        p = p + torch.sigmoid(net(inp.flip((3, 4))).float()).reshape(B, T, T).flip((1, 2))
+            G[i:i + B] = (ok.float().mean(1) > 0.5).float(); P[i:i + B] = p / (len(self.nets) * (1 + self.turn)) * G[i:i + B]
         # back to voxels: per (v,u) column, linear interpolation between neighbouring height fields
         wi = torch.arange(int(math.floor(float(s[0]))) - 2, int(math.ceil(float(s[-1]))) + 3, device=self.dev).float()
         Hc = H.permute(1, 2, 0).reshape(-1, S).contiguous(); Pc = P.permute(1, 2, 0).reshape(-1, S)

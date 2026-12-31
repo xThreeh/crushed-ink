@@ -153,12 +153,12 @@ class Reader(nn.Module):
         return self.net(torch.cat([a, other] if self.order.startswith("attention") else [other, a], 1))
 
 
-def load_surface(path: str) -> nn.Module:
-    net = ResUNet(3, 1, 2, skip=1)
+def load_surface(path: str, exact: bool = False) -> nn.Module:
+    net = ResUNet(3, 1, 2, skip=0 if exact else 1)
     with torch.serialization.safe_globals([np._core.multiarray.scalar, np.dtype, *(type(np.dtype(t)) for t in ("f4", "f8", "i4", "i8"))]):
         p = torch.load(path, map_location="cpu", weights_only=True)["network_weights"]
-    p = _translate(p, "encoder.", "decoder.", "decoder.seg_layers.3.")
-    net.load_state_dict({k: v for k, v in p.items() if not k.startswith(("up.4.", "dec.4."))})
+    p = _translate(p, "encoder.", "decoder.", "decoder.seg_layers.4." if exact else "decoder.seg_layers.3.")
+    net.load_state_dict({k: v for k, v in p.items() if exact or not k.startswith(("up.4.", "dec.4."))})
     return net
 
 
@@ -167,12 +167,14 @@ class Sheets:
 
     The scan is read by windows of 192 voxels that start every 160, blended with a Gaussian weight. Each one is read once and shared by
     all the cubes that touch it. The answer has half the resolution of the scan, enough for the direction of the sheets.
+
+    With `exact`, each cube is read on its own at full resolution, in eight windows that reach its faces: slower.
     """
 
     SIZE, STEP = 192, 160
 
-    def __init__(self, net: nn.Module, volume, device="cuda"):
-        self.net, self.volume, self.dev, self.kept = net, volume, device, {}
+    def __init__(self, net: nn.Module, volume, device="cuda", exact: bool = False):
+        self.net, self.volume, self.dev, self.kept, self.exact = net, volume, device, {}, exact
         g = torch.exp(-0.5 * ((torch.arange(self.SIZE // 2, device=device) - (self.SIZE / 2 - 1) / 2) / (self.SIZE / 16)) ** 2)
         self.g = (g[:, None, None] * g[:, None] * g).clamp(min=1e-4)
 
@@ -187,7 +189,22 @@ class Sheets:
             self.kept[k] = y
         return self.kept[k]
 
+    def alone(self, x: torch.Tensor) -> torch.Tensor:
+        n = self.SIZE
+        x = (x.to(self.dev).float().clamp(0, 212) - 87.544) / 47.744
+        g = torch.exp(-0.5 * ((torch.arange(n, device=self.dev) - (n - 1) / 2) / (n / 8)) ** 2)
+        g = (g[:, None, None] * g[:, None] * g).clamp(min=1e-4)
+        out, total = torch.zeros_like(x), torch.zeros_like(x)
+        for c in np.ndindex(2, 2, 2):
+            q = tuple(slice(i * (m - n), i * (m - n) + n) for i, m in zip(c, x.shape))
+            with torch.no_grad(), torch.autocast(self.dev, half_type()):
+                out[q] += g * self.net(x[q][None, None]).float().softmax(1)[0, 1]
+            total[q] += g
+        return out / total
+
     def __call__(self, corner, size: int = 256) -> torch.Tensor:
+        if self.exact:
+            return self.alone(torch.from_numpy(self.volume.box(corner, size)))
         out = torch.zeros((size // 2,) * 3, device=self.dev)
         total = torch.zeros_like(out)
         first = [(v - self.SIZE) // self.STEP + 1 for v in corner]
@@ -290,13 +307,13 @@ class Predictor:
     The weight of a cube falls linearly to 0 across its overlap with the next one, the same for every scroll.
     """
 
-    def __init__(self, volume, surface: str, readers, out=None, step: int = 128):
+    def __init__(self, volume, surface: str, readers, out=None, step: int = 128, exact: bool = False):
         if not torch.cuda.is_available():
             raise SystemExit("crushed_ink needs an NVIDIA GPU and a CUDA build of PyTorch: see the install line of the README")
         self.volume, self.step, self.read, self.partial = volume, step, set(), {}
         self.out = out
-        self.sheets = Sheets(load_surface(fetch(surface)).cuda().eval(), volume)
-        self.lift = Lift([Reader(fetch(r)).cuda().eval() for r in readers])
+        self.sheets = Sheets(load_surface(fetch(surface), exact).cuda().eval(), volume, exact=exact)
+        self.lift = Lift([Reader(fetch(r)).cuda().eval() for r in readers], turn=exact)
         self.window = self.weights()
 
     def weights(self) -> np.ndarray:
@@ -399,8 +416,37 @@ def ome_zarr(output: str, shape):
                            dimension_separator="/")
 
 
+def levels(output: str, last: int = 5):
+    """Adds the smaller copies of the output, each half the size of the one before, that viewers show when they zoom out.
+
+    A voxel is the mean of the ones that were read among the 2 x 2 x 2 under it, and 0 if there are none."""
+    from pathlib import Path
+
+    import zarr
+    group = zarr.open_group(output, mode="a", zarr_format=2)
+    for k in range(1, last + 1):
+        big = group[str(k - 1)]
+        shape = tuple(-(-n // 2) for n in big.shape)
+        small = zarr.open_array(f"{output}/{k}", mode="w", shape=shape, chunks=(128,) * 3, dtype="u1", fill_value=0, zarr_format=2,
+                                dimension_separator="/")
+        written = {tuple(int(v) // 2 for v in f.relative_to(f"{output}/{k - 1}").parts)
+                   for f in Path(f"{output}/{k - 1}").glob("[0-9]*/[0-9]*/[0-9]*")}
+        for c in sorted(written):
+            x = np.zeros((256,) * 3, np.float32)
+            y = big[tuple(slice(256 * i, 256 * i + 256) for i in c)]
+            x[tuple(slice(0, n) for n in y.shape)] = y
+            x = x.reshape(128, 2, 128, 2, 128, 2)
+            y = np.rint(x.sum((1, 3, 5)) / np.maximum((x > 0).sum((1, 3, 5)), 1)).astype(np.uint8)
+            q = tuple(slice(128 * i, min(128 * i + 128, n)) for i, n in zip(c, shape))
+            small[q] = y[tuple(slice(0, t.stop - t.start) for t in q)]
+    group.attrs["multiscales"] = [{
+        "version": "0.4", "axes": [{"name": k, "type": "space"} for k in "zyx"],
+        "datasets": [{"path": str(k), "coordinateTransformations": [{"type": "scale", "scale": [2.0 ** k] * 3}]}
+                     for k in range(last + 1)]}]
+
+
 def infer(volume: str, output: str, box: list[int], surface: str, readers=READERS, step: int = 128,
-          part: str = "0/1", face: str = "inner", tile: int = 12):
+          part: str = "0/1", face: str = "inner", tile: int = 12, exact: bool = False):
     """Ink of the box z0 z1 y0 y1 x0 x1 (-1: to the end) in an OME-Zarr with chunks of 128.
 
     The box is cut in columns of `tile` x `tile` chunks that do not depend on each other: `part` i/n does every n-th one, so
@@ -410,14 +456,15 @@ def infer(volume: str, output: str, box: list[int], surface: str, readers=READER
 
     vol = Volume(volume)
     out = ome_zarr(output, vol.shape)
-    p = Predictor(vol, surface, readers, outline(volume, face), step)
+    p = Predictor(vol, surface, readers, outline(volume, face), step, exact)
     vol.inside = p.out.touches
     lo = [box[2 * i] // 128 for i in range(3)]
     hi = [((box[2 * i + 1] if 0 < box[2 * i + 1] < vol.shape[i] else vol.shape[i]) - 1) // 128 + 1 for i in range(3)]
     columns = [(y, x) for y in range(lo[1], hi[1], tile) for x in range(lo[2], hi[2], tile)]
     i, n = map(int, part.split("/"))
+    marks = [Path(f"{output}.done") / f"{lo[0]}-{hi[0]}-{ty}-{tx}" for ty, tx in columns]
     for number, (ty, tx) in list(enumerate(columns))[i::n]:
-        mark = Path(f"{output}.done") / f"{lo[0]}-{hi[0]}-{ty}-{tx}"
+        mark = marks[number]
         if mark.exists():
             continue
         p.read, p.partial, p.sheets.kept, vol.kept = set(), {}, {}, {}
@@ -438,6 +485,8 @@ def infer(volume: str, output: str, box: list[int], surface: str, readers=READER
         mark.parent.mkdir(exist_ok=True)
         mark.touch()
         print(f"column {number + 1} of {len(columns)} done", flush=True)
+    if all(m.exists() for m in marks):  # the last process to finish
+        levels(output)
 
 
 if __name__ == "__main__":
@@ -452,5 +501,7 @@ if __name__ == "__main__":
     a.add_argument("--part", default="0/1", help="i/n: do every n-th column, one process per GPU")
     a.add_argument("--face", choices=("inner", "outer"), default="inner",
                    help="written face: inner in a closed scroll; in a flat fragment read a small box both ways and keep the one with letters")
+    a.add_argument("--exact", action="store_true",
+                   help="read each surface twice, also turned by 180 degrees, and mark the sheets at full resolution: slower, for crushed papyrus")
     a = a.parse_args()
-    infer(a.volume, a.output, a.box, a.surface, a.readers, a.step, a.part, a.face)
+    infer(a.volume, a.output, a.box, a.surface, a.readers, a.step, a.part, a.face, exact=a.exact)
